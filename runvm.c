@@ -56,6 +56,30 @@ static char image[MAXIMAGE];
 static void
 completein(int vm, int size, uint val)
 {
+  uint64 rax = 0;
+  
+  // For 1 or 2 byte writes, we need the existing value of RAX to preserve upper bytes.
+  // For 4 bytes, x86-64 semantics specify zero-extension, clearing the upper 32 bits.
+  if(size == 1 || size == 2){
+    vmgetreg(vm, VMREG_RAX, &rax);
+  }
+
+  // Mask val to keep only the valid bits for the given size
+  uint mask = (size == 1 ? 0xFF : (size == 2 ? 0xFFFF : 0xFFFFFFFF));
+  uint clean_val = val & mask;
+
+  if(size == 4){
+    // 4-byte write zero-extends into upper 32 bits of RAX
+    rax = clean_val;
+  } else if(size == 1){
+    // 1-byte write modifies AL (lower 8 bits) while leaving upper bytes untouched
+    rax = (rax & ~0xFFULL) | clean_val;
+  } else if(size == 2){
+    // 2-byte write modifies AX (lower 16 bits) while leaving upper bytes untouched
+    rax = (rax & ~0xFFFFULL) | clean_val;
+  }
+
+  vmsetreg(vm, VMREG_RAX, rax);
 }
 
 /*
