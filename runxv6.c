@@ -288,6 +288,62 @@ static void
 mptables(void)
 {
   /* HW2 Part 3: write this function; see HW2.md. */
+  /* HW2: Set base memory size (640 KB) at 0x413 as a PC BIOS does */
+  uint16 basemem = 640;
+  if(vmmem(vm, 0x413, &basemem, sizeof(basemem), VMMEM_WRITE) < 0)
+    die("vmmem basemem failed");
+
+  /* HW2: Build MP tables at 0xF0000 */
+  struct {
+    struct mpconf conf;
+    struct mpproc proc;
+    struct mpioapic ioapic;
+  } mp;
+  struct mp mpptr;
+  uchar sum;
+
+  /* 1. Build the Configuration Table Header and Entries */
+  memset(&mp, 0, sizeof(mp));
+  
+  // Header (PCMP)
+  memmove(mp.conf.signature, "PCMP", 4);
+  mp.conf.length = sizeof(mp);
+  mp.conf.version = 4;
+  mp.conf.entry = 2; // 1 processor + 1 I/O APIC
+  mp.conf.lapicaddr = VM_LAPIC_ADDR;
+
+  // Processor Entry
+  mp.proc.type = MPPROC;
+  mp.proc.flags = MPBOOT | 0x01; // bootstrap processor, enabled
+  mp.proc.version = 0x14;
+
+  // I/O APIC Entry
+  mp.ioapic.type = MPIOAPIC;
+  mp.ioapic.flags = 0x01; // enabled
+  mp.ioapic.version = 0x11;
+  mp.ioapic.addr = VM_IOAPIC_ADDR;
+
+  // Compute checksum for configuration table
+  mp.conf.checksum = checksum((uchar*)&mp, sizeof(mp));
+
+  // Copy configuration table to 0xF0010
+  if(vmmem(vm, 0xF0010, &mp, sizeof(mp), VMMEM_WRITE) < 0)
+    die("vmmem mpconf failed");
+
+  /* 2. Build the Floating Pointer Structure */
+  memset(&mpptr, 0, sizeof(mpptr));
+  memmove(mpptr.signature, "_MP_", 4);
+  mpptr.physaddr = 0xF0010;
+  mpptr.length = 1;
+  mpptr.specrev = 4;
+  mpptr.type = 0; // configuration table is present
+
+  // Compute checksum for floating pointer structure
+  mpptr.checksum = checksum((uchar*)&mpptr, sizeof(mpptr));
+
+  // Copy floating pointer structure to 0xF0000
+  if(vmmem(vm, 0xF0000, &mpptr, sizeof(mpptr), VMMEM_WRITE) < 0)
+    die("vmmem mpptr failed");
 }
 
 /* ------------------------------------------------------------------
@@ -689,7 +745,36 @@ static void
 idestring(struct vmexit *e)
 {
   /* HW2 Part 5: write this function; see HW2.md. */
-  die("idestring not written");
+  uint64 size = e->io.size;
+  uint64 count = e->io.count;
+  uint64 total_bytes = count * size;
+
+  if (idepos + total_bytes > idelen)
+    die("idestring: transfer length exceeds ide buffer capacity");
+
+  char *buf = idebuf + idepos;
+  int flags = VMMEM_VIRT;
+  if (e->io.in)
+    flags |= VMMEM_WRITE;
+
+  if (vmmem(vm, e->io.addr, buf, total_bytes, flags) < 0)
+    die("idestring: vmmem translation failed for guest buffer address");
+
+  // Update RDI (for INS) or RSI (for OUTS). DF is assumed 0, so address increments.
+  uint64 reg_id = e->io.in ? VMREG_RDI : VMREG_RSI;
+  uint64 reg_val = 0;
+  vmgetreg(vm, reg_id, &reg_val);
+  reg_val += total_bytes;
+  vmsetreg(vm, reg_id, reg_val);
+
+  // If instruction had a REP prefix, set RCX to 0; otherwise leave it unchanged.
+  if (e->io.rep) {
+    vmsetreg(vm, VMREG_RCX, 0);
+  }
+
+  // Update IDE position and complete the transaction
+  idepos += total_bytes;
+  idedone(total_bytes);
 }
 
 /* Ports 0x1F0-0x1F7, and 0x3F6 (control and alternate status). */

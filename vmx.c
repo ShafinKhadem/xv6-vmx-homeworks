@@ -489,6 +489,12 @@ vmcsinit(struct vm *vm)
    */
   vmwrite(PIN_BASED_VM_EXEC_CONTROL, pin);
   vmwrite(CPU_BASED_VM_EXEC_CONTROL, cpu);
+  /*
+   * HW2: keep the base value.  vmxinject() writes this field again
+   * before every entry, as cpuctl plus, when needed, interrupt-window
+   * exiting; it needs the value without that bit to turn it off.
+   */
+  vm->cpuctl = cpu;  /* vmrun() adds interrupt-window exiting to it */
   vmwrite(SECONDARY_VM_EXEC_CONTROL, cpu2);
   vmwrite(VM_EXIT_CONTROLS, exitctl);
   vmwrite(VM_ENTRY_CONTROLS, entryctl);
@@ -496,12 +502,22 @@ vmcsinit(struct vm *vm)
   /*
    * The exception bitmap has one bit per exception vector 0-31; a set
    * bit makes that exception cause a VM exit instead of being
-   * delivered through the guest's IDT.  The guest has no IDT yet, so
-   * without this any guest exception would escalate to a triple fault
-   * with no information.  With it, each exception exits with its
-   * vector, error code, and RIP.
+   * delivered through the guest's IDT (SDM 27.6.3).  HW1's hello-world
+   * guest had no IDT, so it set every bit: each guest exception then
+   * exited with its vector, error code and RIP instead of escalating to
+   * a triple fault.  An xv6 guest handles its own exceptions (page
+   * faults, the system-call trap), so here no exception exits.  A guest
+   * without an IDT that faults now triple faults (EXIT_TRIPLE_FAULT).
    */
-  vmwrite(EXCEPTION_BITMAP, 0xFFFFFFFF);  /* no guest IDT: exit on everything */
+  /*
+   * With a bit set, the hypervisor would have to hand each such
+   * exception back to the guest by injecting it (SDM 29.6), at the cost
+   * of a VM exit every time.  With the bitmap clear, the CPU delivers
+   * exceptions itself, through the IDT that the guest loaded with LIDT.
+   * (INT $64, xv6's system call, is a software interrupt, not an
+   * exception, so the bitmap never applies to it; SDM 28.2.)
+   */
+  vmwrite(EXCEPTION_BITMAP, 0);
   /*
    * For page faults the mask/match pair further filters which error
    * codes exit; with all bits set in the bitmap, mask = match = 0
@@ -792,7 +808,7 @@ vmcreate(char *image, int len, int memsz)
   struct vm *vm;
   uint64 gpa, *pte, need;
   char *mem;
-  int id, n, off, r;
+  int id, n, off, r, i;
 
   /* HW1 part 2: write this function; see HW1.md. */
   /* The image must fit in guest memory above its load address. */
@@ -871,6 +887,46 @@ vmcreate(char *image, int len, int memsz)
     if((pte = eptwalk(vm->ept, gpa, 1)) == 0 || (mem = kalloc()) == 0)
       goto bad;
     memset(mem, 0, PGSIZE);
+    *pte = V2P(mem) | EPT_RWX | EPT_MEMTYPE_WB;
+  }
+
+  /*
+   * HW2: xv6 programs its local APIC and I/O APIC through memory-mapped
+   * registers at these guest-physical addresses.  Back each with a zeroed
+   * page of ordinary memory: writes are kept and read back, which is all
+   * xv6 needs to boot.  This is not an emulation of either device;
+   * interrupts are delivered by injection instead (vminject()).
+   */
+  /*
+   * Without these pages, xv6's first access to its local APIC would hit
+   * an unmapped guest-physical address and cause an EPT violation exit,
+   * which runxv6 treats as fatal.
+   */
+  for(i = 0; i < 2; i++){
+    /* Page 0 is the local APIC, page 1 the I/O APIC. */
+    gpa = i == 0 ? VM_LAPIC_ADDR : VM_IOAPIC_ADDR;
+    /*
+     * Both addresses lie just below 4 GB, far above memsz (at most
+     * VM_MAXMEM), so the loop above did not reach them: eptwalk() with
+     * alloc = 1 creates the EPT tables on the way to them.
+     */
+    if((pte = eptwalk(vm->ept, gpa, 1)) == 0 || (mem = kalloc()) == 0)
+      goto bad;
+    /*
+     * Zeroed, every location reads as 0 until xv6 writes it, and then
+     * as the value written.  So the local APIC ID reads 0, the APIC id
+     * that runxv6's MP table gives the one CPU, and the I/O APIC ID
+     * reads 0, the id in the MP table's I/O APIC entry.  The
+     * delivery-status bit (12) of the interrupt command register, which
+     * xv6 polls after writing that register, reads back as the 0 that
+     * xv6 wrote, so the poll ends at once.
+     */
+    memset(mem, 0, PGSIZE);
+    /*
+     * A real APIC page is uncached device memory.  This one is ordinary
+     * write-back memory: nothing reacts to the guest's stores, so
+     * caching them does no harm.
+     */
     *pte = V2P(mem) | EPT_RWX | EPT_MEMTYPE_WB;
   }
 
@@ -1039,6 +1095,30 @@ vmxhandle(struct vm *vm, struct vmexit *e, uint inslen)
   switch(e->reason){
   case EXIT_EXTERNAL_INTR:
     /*
+     * HW2: once the host timer has ticked since vmrun() was called,
+     * return to user space, so that runxv6 gets to run at least once per
+     * tick: it polls for console input and injects the guest's timer
+     * interrupt.  Otherwise just resume the guest.
+     */
+    /*
+     * runxv6 is an ordinary single-threaded process: while vmrun()
+     * loops in the kernel, it cannot run.  If vmrun() returned only on
+     * I/O or HLT, a guest computing in a loop would get no timer
+     * interrupts (no preemption, no sleep() wakeups) and no typed keys.
+     * Returning on every host interrupt would also work, but would
+     * cost a trip to user space each time; once per tick is enough.
+     * (Each CPU's local APIC timer interrupt causes one of these exits,
+     * so one comes about once per tick even in an idle host.)
+     * Host scheduling does not depend on it: the timer interrupt taken
+     * at popcli() in vmrun() can already make this process yield().
+     *
+     * ticks is advanced by CPU 0's timer interrupt (trap.c), possibly
+     * just now at popcli().  It is read without tickslock: a stale value
+     * only delays the return to a later exit.
+     */
+    if(ticks != vm->starttick)
+      return 0;
+    /*
      * The interrupt is still pending in the local APIC (we don't
      * acknowledge it on exit), so the host took it at popcli().
      * Nothing to do but resume the guest.
@@ -1067,14 +1147,65 @@ vmxhandle(struct vm *vm, struct vmexit *e, uint inslen)
     /* Skip the HLT so a later vmrun() continues after it. */
     vm->rip += inslen;
     return 0;
+  case EXIT_INTR_WINDOW:
+    /*
+     * HW2: the guest can take an interrupt now.  Resume it; vmrun()
+     * injects the pending interrupt on this entry.
+     */
+    /*
+     * The CPU took this exit before the first instruction at which
+     * RFLAGS.IF = 1 and there is no blocking by STI or MOV SS (SDM 28.2).
+     * The saved RIP is that instruction, which has not run (SDM 30.3.3),
+     * so RIP is not advanced.  The control itself stays set until
+     * vmxinject() writes the base controls back on the next entry;
+     * left on, it would exit before every instruction.  No trip to user
+     * space: the kernel has everything needed to inject.
+     */
+    return 1;
+  case EXIT_CPUID:
+    /* HW2: emulate it for the guest; see vmxcpuid(). */
+    vmxcpuid(vm);
+    /*
+     * The exit is fault-like: CPUID did not execute, and the saved RIP
+     * points at it (SDM 28.1, 30.3.3).  Skip its 2 bytes (0F A2);
+     * otherwise the guest would execute it again and exit forever.
+     */
+    vm->rip += inslen;
+    return 1;
   case EXIT_IO:
     /*
      * The guest executed IN or OUT. Decode port, size, and direction (in/out)
      * from exit qualification (e->qual), record OUT data if applicable,
      * advance RIP past the instruction, and return 0 to pass to user space (runvm).
      */
-    if(e->qual & (1 << 4)){  /* String instruction bit set (INS/OUTS) */
-      return 0;
+    /*
+     * HW2: string I/O (INS/OUTS, as in xv6's insl/outsl for the IDE
+     * disk).  Bit 5 says it has a REP prefix.  vmrun() has already read
+     * the guest-virtual address of the memory operand into e->io.addr.
+     * runxv6 does the whole transfer at once (all RCX iterations of a
+     * REP) and updates RCX and RSI or RDI, so the RIP can be advanced
+     * here, as for any other I/O exit.
+     */
+    /*
+     * Why that is right: the exit is fault-like (SDM 28.1), so no
+     * iteration has run yet and RCX still holds the full count.  Once
+     * runxv6 has done all of them and set RCX to 0 and RSI or RDI past
+     * the buffer, the guest is in the state the CPU leaves at the end of
+     * the instruction, and the next one must run.  A monitor that did
+     * only part of the work would instead leave RIP alone: the CPU
+     * would run the REP instruction again (exiting again) for the
+     * iterations that remain.
+     */
+    if(e->qual & (1 << 4)){
+      /* Bit 4 of the exit qualification: INS or OUTS (Table 30-5). */
+      e->io.string = 1;
+      e->io.rep = (e->qual >> 5) & 1;
+      /*
+       * A REP prefix repeats the transfer RCX times (xv6's insl and
+       * outsl load RCX with the count); without one, a single unit
+       * moves.  RCX is the guest's value, saved by vmx_exit.
+       */
+      e->io.count = e->io.rep ? vm->regs.rcx : 1;
     }
     
     e->io.port = e->qual >> 16;
@@ -1083,7 +1214,11 @@ vmxhandle(struct vm *vm, struct vmexit *e, uint inslen)
     e->io.size = (size_code == 3 ? 4 : size_code + 1);
     e->io.in = (e->qual >> 3) & 1;
 
-    if(!e->io.in){
+    /*
+     * HW2: not for OUTS, whose data is in guest memory at e->io.addr;
+     * runxv6 reads it there with vmmem().
+     */
+    if(!e->io.in && !e->io.string){
       // OUT instruction: record the data being sent from guest RAX
       e->io.data = vm->regs.rax & iomask(e->io.size);
     }
@@ -1118,6 +1253,11 @@ vmrun(int id, struct vmexit *ue)
 
   if((vm = getvm(id)) == 0)
     return -1;
+  /*
+   * HW2: once per call, not per entry: vmxhandle() returns to user
+   * space at the first external-interrupt exit after ticks moves on.
+   */
+  vm->starttick = ticks;
 
   for(;;){
     /* Check for kill between guest runs, since the guest may spin. */
@@ -1164,6 +1304,13 @@ vmrun(int id, struct vmexit *ue)
     if(vm->efer & EFER_LMA)
       entryctl |= ENTRY_IA32E_MODE_GUEST;
     vmwrite(VM_ENTRY_CONTROLS, entryctl);
+    /*
+     * HW2: set up event injection last, right before the entry, with
+     * the VMCS current and interrupts off.  It depends on the RFLAGS
+     * written above, and on anything vminject() queued since the last
+     * entry.
+     */
+    vmxinject(vm);
 
     /*
      * Enter the guest (vmxasm.S).  The second argument is "launched":
@@ -1207,6 +1354,47 @@ vmrun(int id, struct vmexit *ue)
       /* Saved because of EXIT_SAVE_IA32_EFER; picks up a new LMA. */
       vm->efer = vmread(GUEST_IA32_EFER);
       e.rip = vm->rip;
+      /* HW2: state for vmmem(), interrupt injection and string I/O. */
+      /*
+       * The guest's own control registers, as the exit saved them (SDM
+       * 30.3.1): the real values, not the read shadows (GUEST_CR4 has
+       * VMXE set).  vmmem() runs after vmrun() has VMCLEARed the VMCS,
+       * when VMREAD is impossible, so keep copies.
+       */
+      vm->cr0 = vmread(GUEST_CR0);
+      vm->cr3 = vmread(GUEST_CR3);
+      vm->cr4 = vmread(GUEST_CR4);
+      /*
+       * STI and MOV SS blocking at the time of the exit (SDM 30.3.4),
+       * for vmxinject() on the next entry.
+       */
+      vm->intrstate = vmread(GUEST_INTERRUPTIBILITY_INFO);
+      /*
+       * The original-event identification.  Read it after every exit,
+       * before VMCLEAR: the next exit overwrites it, and a valid event
+       * not re-injected is lost (see vmxinject()).
+       */
+      vm->idtvec = vmread(IDT_VECTORING_INFO);
+      /*
+       * The error code and instruction length mean something only for
+       * a valid event (SDM 30.2.4): the error code if bit 11 is set,
+       * the length for software events.  For an exit during delivery
+       * of a software interrupt or exception, the VM-exit instruction
+       * length is that of the INT instruction (SDM 30.2.5).
+       */
+      if(vm->idtvec & INTR_INFO_VALID){
+        vm->idterr = vmread(IDT_VECTORING_ERROR_CODE);
+        vm->idtlen = inslen;
+      }
+      /*
+       * For INS and OUTS (bit 4 of the qualification), the CPU saves the
+       * linear address of the memory operand: the ES base plus RDI for
+       * INS, the DS (or override) base plus RSI for OUTS (SDM 30.2.1).
+       * xv6 runs in 64-bit mode, where those bases are 0, so it is RDI
+       * or RSI itself.  For other exits the field is not meaningful.
+       */
+      if(e.reason == EXIT_IO && (e.qual & (1 << 4)))
+        e.io.addr = vmread(GUEST_LINEAR_ADDRESS);
     }
     /* Release the VMCS and turn interrupts back on (HW1 part 5, Step 8). */
     vmclear(V2P(vm->vmcs));
@@ -1252,7 +1440,25 @@ static char*
 gpa2kva(struct vm *vm, uint64 gpa)
 {
   /* HW2 Part 2: paste Step 2 of HW2.md. */
-  return 0;
+  uint64 *pte;
+
+  /*
+   * Walk the EPT in software, as the CPU does for every guest access.
+   * alloc = 0: never create tables; eptwalk() returns 0 when a table
+   * on the way is missing (gpa is above memsz and is not an APIC page).
+   * A leaf entry may exist but be empty, if its page table was created
+   * for a neighboring page; no R/W/X bit means "not present".
+   */
+  if((pte = eptwalk(vm->ept, gpa, 0)) == 0 || !(*pte & EPT_RWX))
+    return 0;
+  /*
+   * EPT_ADDR() keeps the host-physical address of the 4 KB page (bits
+   * 51:12), dropping the permission and memory-type bits; P2V() turns it
+   * into the kernel's mapping of that page, and the low 12 bits of gpa
+   * are the offset in it.  The result is good only up to the end of
+   * this page: the next guest page may be anywhere in host memory.
+   */
+  return (char*)P2V(EPT_ADDR(*pte)) + gpa % PGSIZE;
 }
 
 /*
@@ -1271,6 +1477,51 @@ gva2gpa(struct vm *vm, uint64 gva, uint64 *gpa)
   int level;
 
   /* HW2 Part 2: write this function; see HW2.md. */
+
+  // 1. Paging off (CR0.PG = 0): no translation
+  if(!(vm->cr0 & CR0_PG)) {
+    *gpa = gva;
+    return 0;
+  }
+
+  // 2. Paging on, but not in long mode (EFER.LMA = 0)
+  if(!(vm->efer & EFER_LMA))
+    return -1;
+
+  // 3. Paging on and long mode: 4-level paging walk
+  table = vm->cr3 & 0x000FFFFFFFFFF000ULL;
+
+  for(level = 3; level >= 0; level--){
+    uint64 index = (gva >> (12 + 9 * level)) & 0x1FF;
+    uint64 entry_gpa = table + index * 8;
+
+    p = (uint64*) gpa2kva(vm, entry_gpa);
+    if(p == 0)
+      return -1;
+
+    e = *p;
+
+    // Check present bit (bit 0)
+    if(!(e & 1))
+      return -1;
+
+    // Check large page PS bit (bit 7) at level 2 (PDPT, 1 GB) and level 1 (PD, 2 MB)
+    if((level == 2 || level == 1) && (e & 0x80)){
+      size = 1ULL << (12 + 9 * level);
+      *gpa = (e & 0x000FFFFFFFFFF000ULL & ~(size - 1)) | (gva & (size - 1));
+      return 0;
+    }
+
+    // Leaf PT entry at level 0
+    if(level == 0){
+      *gpa = (e & 0x000FFFFFFFFFF000ULL) | (gva & 0xFFFULL);
+      return 0;
+    }
+
+    // Descend to next table level
+    table = e & 0x000FFFFFFFFFF000ULL;
+  }
+
   return -1;
 }
 
@@ -1292,7 +1543,54 @@ vmmem(int id, uint64 addr, char *buf, int len, int flags)
   int n, off;
 
   /* HW2 Part 2: paste Steps 4 and 5 of HW2.md. */
-  return -1;
+
+  /*
+   * Only the owner may touch the VM's memory.  The guest is not running
+   * now: xv6 processes have one thread, and this one is in a system
+   * call, not in vmrun().  buf is the caller's user buffer, which
+   * sys_vmmem() checked with argptr(); the kernel can use it directly
+   * because it runs on the process's page table.
+   */
+  if((vm = getvm(id)) == 0 || len < 0)
+    return -1;
+
+  /*
+   * One page per iteration.  Contiguous guest addresses need not be
+   * contiguous in host memory: each 4 KB guest-physical page is its own
+   * kalloc() page, and consecutive guest-virtual pages may map to
+   * unrelated guest-physical ones.  So translate again at every page
+   * boundary.  Even inside a 2 MB or 1 GB guest page, the EPT maps
+   * 4 KB pages, so the copy still stops at each 4 KB boundary.
+   */
+  for(off = 0; off < len; off += n){
+    if(flags & VMMEM_VIRT){
+      /* Through the guest's page tables, as the guest's MMU would. */
+      if(gva2gpa(vm, addr + off, &gpa) < 0)
+        return -1;
+    } else {
+      gpa = addr + off;
+    }
+    /* Then through the EPT to the host page; 0 if outside the guest. */
+    if((k = gpa2kva(vm, gpa)) == 0)
+      return -1;
+    /* Stay within one guest page: the next one may be elsewhere. */
+    /*
+     * Translation keeps the low 12 bits, so the page offset of addr +
+     * off is also that of gpa and of k.
+     */
+    n = PGSIZE - (addr + off) % PGSIZE;
+    if(n > len - off)
+      n = len - off;
+    /*
+     * A failure on a later page returns -1 with the earlier pages
+     * already copied; runxv6 treats any failure as fatal anyway.
+     */
+    if(flags & VMMEM_WRITE)
+      memmove(k, buf + off, n);
+    else
+      memmove(buf + off, k, n);
+  }
+  return len;
 }
 
 /*
@@ -1305,7 +1603,6 @@ int
 vminject(int id, int vector)
 {
   struct vm *vm;
-
   /*
    * Vectors 0-31 are reserved by the architecture, for exceptions and
    * the NMI (SDM 13.8.3); the guest's IDT handles them as such, so an
@@ -1362,6 +1659,22 @@ static void
 vmxcpuid(struct vm *vm)
 {
   /* HW2 Part 3: write this function; see HW2.md. */
+  uint leaf = vm->regs.rax; // Save the requested leaf first!
+  uint eax = leaf;
+  uint ecx = vm->regs.rcx;
+  uint ebx, edx;
+
+  asm volatile("cpuid"
+               : "=a" (eax), "=b" (ebx), "=c" (ecx), "=d" (edx)
+               : "a" (eax), "c" (ecx));
+
+  if(leaf == 1)
+    ecx &= ~CPUID1_ECX_VMX;
+
+  vm->regs.rax = eax;
+  vm->regs.rbx = ebx;
+  vm->regs.rcx = ecx;
+  vm->regs.rdx = edx;
 }
 
 /*
@@ -1386,6 +1699,42 @@ static void
 vmxinject(struct vm *vm)
 {
   /* HW2 Part 4: write this function; see HW2.md. */
-  vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
-  vmwrite(CPU_BASED_VM_EXEC_CONTROL, vm->cpuctl);
+  uint64 cpuctl = vm->cpuctl;
+  uint64 intrinfo = 0;
+  uint64 error = 0;
+  uint64 inslen = 0;
+  int vec;
+
+  // Rule 1: Re-inject an event whose delivery the last exit interrupted.
+  if(vm->idtvec & INTR_INFO_VALID){
+    intrinfo = vm->idtvec & ~0x1000ULL; // clear bit 12 (reserved in injected, undefined in original)
+    if(vm->idtvec & INTR_INFO_ERROR_VALID){
+      error = vm->idterr;
+    }
+    uint type = (vm->idtvec >> 8) & 7;
+    if(type >= 4 && type <= 6){ // software interrupt / exception (types 4, 5, 6)
+      inslen = vm->idtlen;
+    }
+    vm->idtvec = 0; // consume the saved IDT-vectoring info
+  } else {
+    // Rule 2: Otherwise, inject the highest pending vector, if the guest can take it now.
+    int can_take = (vm->rflags & FL_IF) &&
+                   !(vm->intrstate & (INTERRUPTIBILITY_STI | INTERRUPTIBILITY_MOVSS));
+
+    if(can_take && (vec = nextpending(vm)) >= 0){
+      intrinfo = vec | (INTR_TYPE_EXT_INTR << 8) | INTR_INFO_VALID;
+      vm->pending[vec / 64] &= ~(1ULL << (vec % 64)); // clear the vector bit in the pending array
+    }
+  }
+
+  // Rule 3: Ask for an interrupt-window exit whenever an interrupt is still pending.
+  if(nextpending(vm) >= 0){
+    cpuctl |= CPU_INTR_WINDOW_EXITING;
+  }
+
+  // Rule 4: Write both fields (and error code / instruction length) on every entry.
+  vmwrite(VM_ENTRY_EXCEPTION_ERROR_CODE, error);
+  vmwrite(VM_ENTRY_INSTRUCTION_LEN, inslen);
+  vmwrite(VM_ENTRY_INTR_INFO_FIELD, intrinfo);
+  vmwrite(CPU_BASED_VM_EXEC_CONTROL, cpuctl);
 }
