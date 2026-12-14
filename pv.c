@@ -107,6 +107,53 @@ pvwalk(uint64 va, uint64 *gpa, int *perm)
   /* HW3 Part 2: write this function; see HW3.md. */
   *gpa = 0;
   *perm = 0;
+
+  if (pv.cr3 == 0) {
+    if (va >= PV_MEM)
+      return -1;
+    *gpa = va;
+    *perm = PTE_W;
+    return 0;
+  }
+
+  table = pv.cr3 & 0x000FFFFFFFFFF000ULL;
+  *perm = PTE_W | PTE_U;
+
+  for (level = 3; level >= 0; level--) {
+    uint64 index;
+
+    if (table >= PV_MEM)
+      return -1;
+
+    index = (va >> (12 + 9 * level)) & 0x1FF;
+    e = ((uint64 *)pv.mem[table / PGSIZE])[index];
+
+    if (!(e & PTE_P))
+      return -1;
+
+    if (!(e & PTE_W))
+      *perm &= ~PTE_W;
+    if (!(e & PTE_U))
+      *perm &= ~PTE_U;
+
+    if ((level == 2 || level == 1) && (e & PTE_PS)) {
+      size = 1ULL << (12 + 9 * level);
+      *gpa = ((e & 0x000FFFFFFFFFF000ULL) & ~(size - 1)) | (va & (size - 1));
+      if (*gpa >= PV_MEM)
+        return -1;
+      return 0;
+    }
+
+    if (level == 0) {
+      *gpa = (e & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
+      if (*gpa >= PV_MEM)
+        return -1;
+      return 0;
+    }
+
+    table = e & 0x000FFFFFFFFFF000ULL;
+  }
+
   return -1;
 }
 
@@ -168,7 +215,30 @@ pvfill(uint64 va, uint64 err)
   pte_t *pte;
 
   /* HW3 Part 2: write this function; see HW3.md. */
-  return -1;
+
+  if (va >= KERNBASE)
+    return -1;
+
+  if (pvwalk(va, &gpa, &perm) < 0)
+    return -1;
+
+  if (pv.user && !(perm & PTE_U))
+    return -1;
+
+  if ((err & 0x2) && !(perm & PTE_W))
+    return -1;
+
+  pte = walkpml4(pv.shadow[pv.user], (void *)va, 1, 0);
+  if (pte == 0)
+    return -1;
+
+  uint64 flags = PTE_P | PTE_U;
+  if (perm & PTE_W)
+    flags |= PTE_W;
+
+  *pte = V2P(pv.mem[gpa / PGSIZE]) | flags;
+  pv.nfill++;
+  return 0;
 }
 
 // The guest's virtual RFLAGS.IF.
@@ -191,7 +261,58 @@ pvtrap(int vec, int haserr, uint64 err)
   int n;
 
   /* HW3 Part 4: write this function; see HW3.md. */
-  return -1;
+  if (pv.idt == 0)
+    return -1;
+
+  if (pvcopy(pv.idt + (uint64)vec * sizeof(g), &g, sizeof(g), 0) < 0)
+    return -1;
+
+  if (!g.p)
+    return -1;
+
+  rip = ((uint64)g.off_63_32 << 32) |
+        ((uint64)g.off_31_16 << 16) |
+        (uint64)g.off_15_0;
+
+  if (rip >= KERNBASE)
+    return -1;
+
+  rsp = pv.user ? pv.kstack : pv.tf.rsp;
+  rsp &= ~0xFULL;
+
+  n = 0;
+  if (haserr)
+    f[n++] = err;
+  f[n++] = pv.tf.rip;
+
+  if (pv.user) {
+    f[n++] = (SEG_UCODE << 3) | DPL_USER;
+  } else {
+    f[n++] = SEG_KCODE << 3;
+  }
+
+  f[n++] = (pv.tf.rflags & ~FL_IF) | (pvif() ? FL_IF : 0);
+  f[n++] = pv.tf.rsp;
+
+  if (pv.user) {
+    f[n++] = (SEG_UDATA << 3) | DPL_USER;
+  } else {
+    f[n++] = SEG_KDATA << 3;
+  }
+
+  rsp -= (uint64)n * sizeof(uint64);
+  if (pvcopy(rsp, f, (uint64)n * sizeof(uint64), 1) < 0)
+    return -1;
+
+  pv.tf.rsp = rsp;
+  pv.tf.rip = rip;
+  pv.user = 0;
+
+  if (g.type == STS_IG64 && pv.vcpu)
+    pv.vcpu->vif = 0;
+
+  pv.ntrap++;
+  return 0;
 }
 
 // HC_IRET: return from a trap, as IRETQ would. The guest's stack holds
@@ -202,7 +323,22 @@ pviret(void)
   uint64 f[6];
 
   /* HW3 Part 4: write this function; see HW3.md. */
-  return -1;
+  if (pvcopy(pv.tf.rsp, f, sizeof(f), 0) < 0)
+    return -1;
+
+  if (f[1] >= KERNBASE)
+    return -1;
+
+  pv.tf.rax = f[0];
+  pv.tf.rip = f[1];
+  pv.tf.rsp = f[4];
+  pv.user = ((f[2] & 0x3) == DPL_USER) ? 1 : 0;
+
+  if (pv.vcpu)
+    pv.vcpu->vif = (f[3] & FL_IF) ? 1 : 0;
+
+  pv.tf.rflags = (f[3] & FL_GUEST) | FL_IF;
+  return 0;
 }
 
 // Deliver the highest pending interrupt, if the guest has interrupts
@@ -214,7 +350,25 @@ pvintr(void)
   int irq;
 
   /* HW3 Part 4: write this function; see HW3.md. */
-  return 0;
+  irq = -1;
+  acquire(&pvlock);
+  if (pvif() && pv.pending != 0) {
+    for (int i = 31; i >= 0; i--) {
+      if (pv.pending & (1U << i)) {
+        irq = i;
+        pv.pending &= ~(1U << i);
+        break;
+      }
+    }
+  }
+  if (pv.vcpu)
+    pv.vcpu->pending = (pv.pending != 0) ? 1 : 0;
+  release(&pvlock);
+
+  if (irq < 0)
+    return 0;
+
+  return pvtrap(T_IRQ0 + irq, 0, 0);
 }
 
 // A hypercall (pvapi.h). Returns 1 if runpv must handle it (pv.exit

@@ -76,29 +76,57 @@ loadgs(ushort v)
 
 // Shared with the host (pvmachine.c).
 extern volatile struct pvcpu pvcpu;
-
+#define _PV_STR(x) #x
+#define PV_STR(x) _PV_STR(x)
 static inline uint64
 hypercall(uint64 nr, uint64 a0, uint64 a1, uint64 a2)
 {
   /* HW3 Part 3: write this function; see HW3.md. */
-  return -1;
+  uint64 ret = nr;
+  asm volatile("int $" PV_STR(T_HCALL)
+               : "=a" (ret)
+               : "0" (ret), "D" (a0), "S" (a1), "d" (a2)
+               : "memory");
+  return ret;
 }
 
 // HW3 Part 3: also write the paravirtual cli(), sti(), lidt(), rcr2(),
 // lcr3() and readrflags(), each next to the native one; see HW3.md.
 #endif
 
+#ifdef PARAVIRT
+static inline void
+cli(void)
+{
+  asm volatile("" : : : "memory");
+  pvcpu.vif = 0;
+  asm volatile("" : : : "memory");
+}
+#else
 static inline void
 cli(void)
 {
     asm volatile("cli");
 }
+#endif
 
+#ifdef PARAVIRT
+static inline void
+sti(void)
+{
+  asm volatile("" : : : "memory");
+  pvcpu.vif = 1;
+  asm volatile("" : : : "memory");
+  if (pvcpu.pending)
+    hypercall(HC_STI, 0, 0, 0);
+}
+#else
 static inline void
 sti(void)
 {
     asm volatile("sti");
 }
+#endif
 
 static inline uint
 xchg(volatile uint *addr, uint newval)
@@ -137,6 +165,13 @@ lgdt(struct segdesc *p, int size)
 
 struct gatedesc;
 
+#ifdef PARAVIRT
+static inline void
+lidt(struct gatedesc *p, int size)
+{
+  hypercall(HC_LIDT, (uint64)p, 0, 0);
+}
+#else
 static inline void
 lidt(struct gatedesc *p, int size)
 {
@@ -150,7 +185,15 @@ lidt(struct gatedesc *p, int size)
 
   asm volatile("lidt (%0)" : : "r" (pd));
 }
+#endif
 
+#ifdef PARAVIRT
+static inline uint64
+rcr2(void)
+{
+  return pvcpu.cr2;
+}
+#else
 static inline uint64
 rcr2(void)
 {
@@ -158,12 +201,21 @@ rcr2(void)
   asm volatile("movq %%cr2,%0" : "=r" (val));
   return val;
 }
+#endif
 
+#ifdef PARAVIRT
+static inline void
+lcr3(uint64 val)
+{
+  hypercall(HC_LCR3, val, 0, 0);
+}
+#else
 static inline void
 lcr3(uint64 val)
 {
   asm volatile("movq %0,%%cr3" : : "r" (val));
 }
+#endif
 
 static inline uint64
 rcr0(void)
@@ -215,6 +267,19 @@ wrmsr(uint msr, uint64 val)
   asm volatile("wrmsr" : : "c" (msr), "a" ((uint)val), "d" ((uint)(val >> 32)));
 }
 
+#ifdef PARAVIRT
+static inline uint64
+readrflags(void)
+{
+  uint64 rflags;
+  asm volatile("pushfq; popq %0" : "=r" (rflags));
+  if (pvcpu.vif)
+    rflags |= 0x00000200; // FL_IF
+  else
+    rflags &= ~0x00000200; // FL_IF
+  return rflags;
+}
+#else
 static inline uint64
 readrflags(void)
 {
@@ -222,6 +287,7 @@ readrflags(void)
   asm volatile("pushfq; popq %0" : "=r" (rflags));
   return rflags;
 }
+#endif
 
 static inline uint64
 rrbp(void)

@@ -173,6 +173,45 @@ iderw(struct buf *b)
   struct virtio_blk_req *req;
 
   /* HW3 Part 5: write this function; see HW3.md. */
+  if (!holdingsleep(&b->lock))
+    panic("iderw: buf not locked");
+  if ((b->flags & (B_VALID | B_DIRTY)) == B_VALID)
+    return;
+  if (b->dev != ROOTDEV)
+    panic("iderw: wrong dev");
+
+  write = (b->flags & B_DIRTY) ? 1 : 0;
+
+  acquire(&disk.lock);
+  while (alloc3(idx) < 0)
+    sleep(&disk.free[0], &disk.lock);
+
+  req = &disk.info[idx[0]].req;
+  req->type = write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
+  req->reserved = 0;
+  req->sector = (uint64)b->blockno * (BSIZE / 512);
+
+  disk.info[idx[0]].b = b;
+  disk.info[idx[0]].status = 0xff;
+
+  setdesc(idx[0], V2P(req), sizeof(*req), VIRTQ_DESC_F_NEXT, idx[1]);
+  setdesc(idx[1], V2P(b->data), BSIZE,
+          VIRTQ_DESC_F_NEXT | (write ? 0 : VIRTQ_DESC_F_WRITE), idx[2]);
+  setdesc(idx[2], V2P(&disk.info[idx[0]].status), 1, VIRTQ_DESC_F_WRITE, 0);
+
+  disk.avail.ring[disk.avail.idx % NUM] = idx[0];
+  __sync_synchronize();
+  disk.avail.idx++;
+  __sync_synchronize();
+
+  viowrite(VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+
+  while ((b->flags & (B_VALID | B_DIRTY)) != B_VALID)
+    sleep(b, &disk.lock);
+
+  disk.info[idx[0]].b = 0;
+  free3(idx);
+  release(&disk.lock);
 }
 
 // Interrupt handler: finish the requests the device has returned.
@@ -183,4 +222,25 @@ ideintr(void)
   int id;
 
   /* HW3 Part 5: write this function; see HW3.md. */
+  acquire(&disk.lock);
+
+  uint32 status_reg = vioread(VIRTIO_MMIO_INTERRUPT_STATUS);
+  viowrite(VIRTIO_MMIO_INTERRUPT_ACK, status_reg);
+
+  while (disk.usedidx != disk.used.idx) {
+    __sync_synchronize();
+    id = disk.used.ring[disk.usedidx % NUM].id;
+    b = disk.info[id].b;
+
+    if (disk.info[id].status != VIRTIO_BLK_S_OK)
+      panic("ideintr: virtio status");
+
+    b->flags |= B_VALID;
+    b->flags &= ~B_DIRTY;
+    wakeup(b);
+
+    disk.usedidx++;
+  }
+
+  release(&disk.lock);
 }

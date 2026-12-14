@@ -216,6 +216,10 @@ switchuvm(struct proc *p)
     panic("switchuvm: no pml4");
 
   pushcli();
+#ifdef PARAVIRT
+  // HW3: the guest has no TSS; the host keeps its RSP0.
+  hypercall(HC_SETKSTACK, (uint64)p->kstack + KSTACKSIZE, 0, 0);
+#else
   struct tssdesc *tss = (struct tssdesc *)&mycpu()->gdt[SEG_TSS];
   *tss = TSS64(STS_T64A, &mycpu()->ts, sizeof(mycpu()->ts)-1, 0);
   mycpu()->ts.rsp0_31_0 = (uint)((uint64)p->kstack + KSTACKSIZE);
@@ -224,6 +228,7 @@ switchuvm(struct proc *p)
   // forbids I/O instructions (e.g., inb and outb) from user space
   mycpu()->ts.iomb = (ushort) 0xFFFF;
   ltr(SEG_TSS << 3);
+#endif
   lcr3(V2P(p->pml4));  // switch to process's address space
   popcli();
 }

@@ -95,8 +95,45 @@ dorequest(uint head)
   int i;
 
   /* HW3 Part 5: write this function; see HW3.md. */
-  die("dorequest: not written");
-  return 0;
+  idx = head;
+  for (i = 0; i < 3; i++) {
+    if (idx >= dev.qnum)
+      die("dorequest: bad desc index");
+    gread(dev.desc + (uint64)idx * 16, &d[i], sizeof(d[i]));
+    if (i < 2) {
+      if (!(d[i].flags & VIRTQ_DESC_F_NEXT))
+        die("dorequest: missing NEXT");
+      idx = d[i].next;
+    }
+  }
+
+  if (d[2].flags & VIRTQ_DESC_F_NEXT)
+    die("dorequest: extra NEXT on last desc");
+  if (d[0].len != sizeof(req) || (d[0].flags & VIRTQ_DESC_F_WRITE))
+    die("dorequest: bad header desc");
+  if (d[2].len != 1 || !(d[2].flags & VIRTQ_DESC_F_WRITE))
+    die("dorequest: bad status desc");
+
+  gread(d[0].addr, &req, sizeof(req));
+
+  n = d[1].len;
+  status = VIRTIO_BLK_S_OK;
+
+  if (n % 512 != 0 || req.sector > nsectors || (n / 512) > nsectors - req.sector) {
+    status = VIRTIO_BLK_S_IOERR;
+  } else if (req.type == VIRTIO_BLK_T_IN && (d[1].flags & VIRTQ_DESC_F_WRITE)) {
+    gwrite(d[1].addr, disk + req.sector * 512, n);
+  } else if (req.type == VIRTIO_BLK_T_OUT && !(d[1].flags & VIRTQ_DESC_F_WRITE)) {
+    gread(d[1].addr, disk + req.sector * 512, n);
+  } else {
+    status = VIRTIO_BLK_S_UNSUPP;
+  }
+
+  gwrite(d[2].addr, &status, sizeof(status));
+
+  if (status == VIRTIO_BLK_S_OK && req.type == VIRTIO_BLK_T_IN)
+    return n + 1;
+  return 1;
 }
 
 /*
@@ -111,7 +148,38 @@ notify(void)
   ushort aidx, head;
 
   /* HW3 Part 5: write this function; see HW3.md. */
-  die("notify: not written");
+  if (!(dev.status & VIRTIO_STATUS_DRIVER_OK) || !dev.qready)
+    die("notify: device not ready");
+  if (dev.qnum < 1 || dev.qnum > VIRTQ_MAX || (dev.qnum & (dev.qnum - 1)) != 0)
+    die("notify: bad qnum");
+
+  gread(dev.avail + VIRTQ_AVAIL_IDX, &aidx, sizeof(aidx));
+
+  if ((ushort)(aidx - dev.lastavail) > dev.qnum)
+    die("notify: avail overflow");
+
+  if (aidx == dev.lastavail)
+    return;
+
+  while (dev.lastavail != aidx) {
+    gread(dev.avail + VIRTQ_AVAIL_RING + 2 * (dev.lastavail % dev.qnum),
+          &head, sizeof(head));
+
+    e.id = head;
+    e.len = dorequest(head);
+
+    gwrite(dev.used + VIRTQ_USED_RING + 8 * (dev.usedidx % dev.qnum),
+           &e, sizeof(e));
+
+    dev.usedidx++;
+    dev.lastavail++;
+  }
+
+  gwrite(dev.used + VIRTQ_USED_IDX, &dev.usedidx, sizeof(dev.usedidx));
+
+  dev.isr |= VIRTIO_INT_USED;
+  if (pvinject(IRQ_IDE) < 0)
+    die("notify: pvinject failed");
 }
 
 /*
